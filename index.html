@@ -1,0 +1,349 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src blob: data:">
+<title>Foldshot · 长截图折叠</title>
+<style>
+:root{--paper:#f6f5ef;--ink:#202923;--quiet:#58665e;--line:#ced1c8;--accent:#ae390d;--wash:#ff662e42;--sheet:#fff;--unit:8px;--radius:8px;--small:14px;--body:16px;--large:24px;--title:clamp(30px,4vw,52px);--gap:calc(2 * var(--unit));--space:calc(3 * var(--unit));color-scheme:light}
+@media(prefers-color-scheme:dark){:root{--paper:#19201d;--ink:#f7f6ee;--quiet:#b4c0b9;--line:#46544b;--sheet:#252f29;--accent:#ff996c}}
+*{box-sizing:border-box}
+body{margin:auto;padding:var(--space);max-width:1180px;background:var(--paper);color:var(--ink);font:var(--body)/1.6 system-ui,"Microsoft YaHei",sans-serif}
+header,nav,.row,footer{display:flex;align-items:center;gap:var(--unit);flex-wrap:wrap}
+header,footer{justify-content:space-between;padding-block:var(--gap);border-bottom:1px solid var(--line)}
+strong{font-size:var(--large);letter-spacing:-.04em;display:flex;align-items:center;gap:var(--unit)}
+svg{color:var(--accent)}
+button{font:inherit;font-size:var(--small);font-weight:600;cursor:pointer;border:1px solid var(--line);padding:var(--unit) var(--gap);color:inherit;border-radius:var(--radius);background:transparent;min-height:42px}
+button:hover:enabled,button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+button:disabled{opacity:.45;cursor:default}
+.primary{background:var(--ink);color:var(--paper);border-color:transparent}
+h1{font-size:var(--title);line-height:1.25;letter-spacing:-.04em;margin:0 0 var(--gap)}
+p,small,footer,output{color:var(--quiet);font-size:var(--small);margin:0}
+#intro{text-align:center;border:2px dashed var(--line);padding:12vh var(--gap);margin-block:var(--space);border-radius:var(--radius)}
+#intro p{font-size:var(--body);margin-bottom:var(--space)}
+#intro nav{justify-content:center}
+.row{margin-block:var(--gap)}
+#stats{margin-left:auto;font-variant-numeric:tabular-nums}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--space)}
+h2{display:flex;align-items:baseline;justify-content:space-between;gap:var(--unit);font-size:var(--body);margin:0 0 var(--unit)}
+small{font-weight:400}
+.pane{max-height:62vh;overflow:auto;background:var(--sheet);border:1px solid var(--line);overscroll-behavior:contain}
+canvas{width:100%;display:block}
+#original{cursor:crosshair;touch-action:none}
+#sourcePane{padding-right:var(--space);background:repeating-linear-gradient(var(--line) 0 1px,transparent 1px var(--unit)) right top / var(--unit) 100% no-repeat,var(--sheet)}
+#cuts{display:flex;gap:var(--unit);flex-wrap:wrap;margin-block:var(--gap)}
+#cuts button{color:var(--accent)}
+footer{border-top:1px solid var(--line);border-bottom:none;margin-top:var(--space)}
+#notice{color:var(--accent);overflow-wrap:anywhere}
+#notice:not(:empty){margin-top:var(--gap)}
+.drag{outline:3px dashed var(--accent);outline-offset:-6px}
+@media(max-width:680px){body{padding:var(--gap)}.grid{grid-template-columns:1fr;gap:var(--gap)}#stats{width:100%}.pane{max-height:44vh}header{padding-top:0}button{padding-inline:var(--unit)}}
+</style>
+<header>
+<strong><svg width="30" height="32" viewBox="0 0 30 32" aria-hidden="true"><path fill="currentColor" d="M2 2h26v7L2 15zm0 17 26-6v6L2 25zm0 10 26-6v7H2z"/></svg>Foldshot</strong>
+<nav><button id="open">打开图片</button><button class="primary" id="save" hidden>导出 PNG</button></nav>
+</header>
+<input id="file" type="file" accept="image/png,image/jpeg,image/webp" hidden>
+<p id="notice" role="alert"></p>
+<main>
+<section id="intro">
+<h1>把长截图折短。</h1>
+<p>拖入或粘贴一张截图，划掉不需要的段落。<br>每处折叠都会留下省略标记。</p>
+<nav><button class="primary" id="choose">选择图片</button><button id="demo">试试时刻表</button></nav>
+</section>
+<section id="editor" hidden>
+<div class="row">
+<button id="undo" title="Ctrl / ⌘ Z">撤销</button><button id="redo" title="Ctrl / ⌘ Shift Z">重做</button><button id="reset">全部还原</button>
+<output id="stats" aria-live="polite"></output>
+</div>
+<div class="grid">
+<section><h2>原图 <small>上下拖选，靠边滚动</small></h2>
+<div class="pane" id="sourcePane"><canvas id="original" aria-label="原图选区"></canvas></div>
+</section>
+<section><h2>导出预览 <small id="size"></small></h2>
+<div class="pane"><canvas id="preview" aria-label="导出预览"></canvas></div></section>
+</div>
+<div id="cuts"></div>
+<p>点选区标签可单独还原。触屏上沿原图右侧刻度滚动。</p>
+</section>
+</main>
+<footer><span>图片只在本机处理，刷新后清空。</span><span>PNG · JPEG · WebP</span></footer>
+<script>
+'use strict'
+const $ = id => document.getElementById(id)
+const source = $('original'), result = $('preview')
+let photo, ranges = [], past = [], future = [], drag, request = 0, exporting = false
+const warn = message => $('notice').textContent = message
+const markerHeight = () => Math.max(1, Math.min(72, Math.round(photo.width / 20)))
+
+function merge(list) {
+  const merged = []
+  for (const [start,end] of [...list].sort((a,b) => a[0]-b[0])) {
+    const last = merged.at(-1)
+    if (last && start <= last[1]) last[1] = Math.max(last[1],end)
+    else merged.push([start,end])
+  }
+  return merged
+}
+
+function paintSource(list) {
+  const ctx = source.getContext('2d')
+  ctx.clearRect(0,0,source.width,source.height)
+  ctx.drawImage(photo,0,0)
+  ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue('--wash').trim()
+  const line = Math.max(1,Math.round(source.width / 360))
+  for (const [a,b] of list) {
+    ctx.fillRect(0,a,source.width,b-a)
+    ctx.save()
+    ctx.fillStyle = '#db4c14'
+    for (const y of [a,b-line]) ctx.fillRect(0,y,source.width,line)
+    ctx.restore()
+  }
+}
+
+function render(list = ranges) {
+  paintSource(list)
+  const w = photo.width, h = photo.height, gap = markerHeight()
+  result.height = h - list.reduce((sum,[a,b]) => sum+b-a-gap,0)
+  const ctx = result.getContext('2d')
+  let from = 0, y = 0
+  function copy(to) {
+    const height = to-from
+    if (height) ctx.drawImage(photo,0,from,w,height,0,y,w,height)
+    y += height
+  }
+  for (const [a,b] of list) {
+    copy(a)
+    ctx.fillStyle = '#f1eee6'
+    ctx.fillRect(0,y,w,gap)
+    ctx.fillStyle = '#746f63'
+    const mid = y + gap/2
+    for (const x of [0.035,0.63]) ctx.fillRect(w*x,Math.floor(mid),w*.335,1)
+    ctx.textAlign = 'center'
+    ctx.textBaseline = 'middle'
+    ctx.font = '600 '+Math.max(1,Math.floor(gap*.52))+'px system-ui'
+    ctx.fillText('⋯  '+(b-a)+' px  ⋯',w/2,mid,w*.24)
+    y += gap
+    from = b
+  }
+  copy(h)
+  $('size').textContent = w+' × '+result.height+' px'
+  $('stats').textContent = list.length+' 处折叠 · 高度减少 '+(100*(1-result.height/h)).toFixed(1)+'%'
+}
+
+function refresh() {
+  render()
+  $('undo').disabled = !past.length
+  $('redo').disabled = !future.length
+  $('reset').disabled = !ranges.length
+  $('cuts').replaceChildren(...ranges.map(([a,b],i) => {
+    const button = document.createElement('button')
+    button.textContent = (a+1)+'–'+b+' px  ×'
+    button.title = '还原第 '+(i+1)+' 处折叠'
+    button.onclick = () => commit(ranges.filter((_,j) => i!==j))
+    return button
+  }))
+}
+
+function commit(next) {
+  if (drag || JSON.stringify(next) === JSON.stringify(ranges)) return
+  past.push(ranges)
+  future = []
+  ranges = next
+  refresh()
+}
+
+function travel(stack,reverse) {
+  if (drag || !stack.length) return
+  reverse.push(ranges)
+  ranges = stack.pop()
+  refresh()
+}
+$('undo').onclick = () => travel(past,future)
+$('redo').onclick = () => travel(future,past)
+$('reset').onclick = () => commit([])
+
+function row(event) {
+  const box = source.getBoundingClientRect()
+  return Math.max(0,Math.min(source.height,Math.round((event.clientY-box.top)*source.height/box.height)))
+}
+
+source.onpointerdown = event => {
+  if (drag || event.button !== 0 || !event.isPrimary) return
+  warn('')
+  source.setPointerCapture(event.pointerId)
+  drag = {id:event.pointerId,start:row(event)}
+  $('save').disabled = true
+}
+
+function selection(event) {
+  const end = row(event), start = drag.start
+  if (Math.abs(end-start) <= markerHeight()) return null
+  const next = merge([...ranges,[Math.min(start,end),Math.max(start,end)]])
+  return next.length===1 && next[0][1]-next[0][0]===source.height ? null : next
+}
+
+const pane = $('sourcePane')
+let frame
+function trackEdge() {
+  if (!drag) return
+  const {top,bottom} = pane.getBoundingClientRect()
+  const y = drag.clientY
+  const speed = Math.max(-20, Math.min(20,
+    Math.min(0,y-top-28) + Math.max(0,y-bottom+28)))
+  const before = pane.scrollTop
+  pane.scrollTop += speed
+  render(selection(drag) || ranges)
+  frame = pane.scrollTop !== before ? requestAnimationFrame(trackEdge) : 0
+}
+source.onpointermove = event => {
+  if (drag?.id !== event.pointerId) return
+  drag.clientY = event.clientY
+  if (!frame) frame = requestAnimationFrame(trackEdge)
+}
+function finish() {
+  cancelAnimationFrame(frame)
+  frame = 0
+  drag = null
+  $('save').disabled = exporting
+}
+source.onpointerup = event => {
+  if (drag?.id !== event.pointerId) return
+  const next = selection(event)
+  finish()
+  if (next) commit(next)
+  else {
+    render()
+    warn('请选取超过 '+markerHeight()+' px 的区域，并保留部分原图。')
+  }
+}
+function cancel() {
+  if (!drag) return
+  finish()
+  render()
+}
+source.onlostpointercapture = source.onpointercancel = cancel
+document.onkeydown = event => {
+  if (event.key === 'Escape') cancel()
+  if (!photo || !(event.metaKey || event.ctrlKey)) return
+  const key = event.key.toLowerCase()
+  if (key !== 'z' && key !== 'y') return
+  event.preventDefault()
+  $(key==='y' || event.shiftKey ? 'redo' : 'undo').click()
+}
+function install(image) {
+  if (ranges.length && !confirm('打开新图会清空当前折叠，继续吗？')) {
+    image.close?.()
+    return
+  }
+  finish()
+  photo?.close?.()
+  photo = image
+  ranges = []
+  past = []
+  future = []
+  source.width = result.width = photo.width
+  source.height = photo.height
+  $('intro').hidden = true
+  $('editor').hidden = $('save').hidden = false
+  warn('')
+  refresh()
+  for (const pane of document.querySelectorAll('.pane')) pane.scrollTop = 0
+}
+
+async function load(file) {
+  const id = ++request
+  if (!file || !['image/png','image/jpeg','image/webp'].includes(file.type)) {
+    warn('请选择 PNG、JPEG 或 WebP 图片。')
+    return
+  }
+  warn('正在读取图片…')
+  let image
+  try {
+    image = await createImageBitmap(file)
+  } catch {
+    if (id === request) warn('无法读取图片，请检查文件是否损坏。')
+    return
+  }
+  if (id !== request) return image.close()
+  warn('')
+  if (image.width*image.height > 24000000 || Math.max(image.width,image.height)>32767) {
+    image.close()
+    return warn('图片过大，请缩小到 2400 万像素以内，单边不超过 32767 px。')
+  }
+  install(image)
+}
+
+$('choose').onclick = $('open').onclick = () => $('file').click()
+$('file').onchange = event => {
+  load(event.target.files[0])
+  event.target.value = ''
+}
+document.onpaste = event => {
+  const image = [...event.clipboardData.files].find(file => file.type.startsWith('image/'))
+  if (image) load(image)
+}
+document.ondragover = event => {
+  event.preventDefault()
+  document.body.classList.add('drag')
+}
+document.ondragleave = event => {
+  if (!event.relatedTarget) document.body.classList.remove('drag')
+}
+document.ondrop = event => {
+  event.preventDefault()
+  document.body.classList.remove('drag')
+  load(event.dataTransfer.files[0])
+}
+
+$('save').onclick = () => {
+  exporting = $('save').disabled = true
+  warn('')
+  result.toBlob(blob => {
+    exporting = false
+    $('save').disabled = !!drag
+    if (!blob) return warn('导出失败，请缩小原图后重试。')
+    const link = document.createElement('a')
+    link.href = URL.createObjectURL(blob)
+    link.download = 'foldshot.png'
+    link.click()
+    setTimeout(() => URL.revokeObjectURL(link.href),60000)
+  },'image/png')
+}
+
+$('demo').onclick = () => {
+  ++request
+  const sheet = document.createElement('canvas')
+  sheet.width = 900
+  sheet.height = 1030
+  const ctx = sheet.getContext('2d')
+  const navy = '#153e43', mint = '#b9efd1', white = '#fffef9', muted = '#506966'
+  function label(text,x,y,font,color) {
+    ctx.fillStyle = color
+    ctx.font = font+' system-ui, sans-serif'
+    ctx.fillText(text,x,y)
+  }
+  ctx.fillStyle = white
+  ctx.fillRect(0,0,900,1030)
+  ctx.fillStyle = navy
+  ctx.fillRect(0,0,900,186)
+  label('COAST LINE     /     07',48,59,'bold 25px',mint)
+  label('海岸线 · 末班车',48,141,'bold 56px',white)
+  label('示例时刻表',710,58,'24px',mint)
+  const stops = ['北港码头','灯塔路','海洋馆','砂石街','观潮台','渔市','白沙湾','南岛车站']
+  stops.forEach((name,i) => {
+    const y = 186+96*i, t = 21*60+18+i*7
+    ctx.fillStyle = i===0 || i===7 ? mint : white
+    ctx.fillRect(0,y,900,95)
+    ctx.fillStyle = '#dae3dd'
+    ctx.fillRect(48,y+95,804,1)
+    label('0'+(i+1),48,y+59,'26px monospace',muted)
+    label(name,145,y+61,'bold 34px',navy)
+    label(Math.floor(t/60)+':'+String(t%60).padStart(2,'0'),735,y+62,'bold 36px monospace',navy)
+  })
+  label('WEEKDAYS    /    工作日',48,1003,'bold 24px',muted)
+  install(sheet)
+  commit([[282,858]])
+}
+</script>
+</html>
